@@ -729,11 +729,24 @@ function HouseholdBudget() {
   }
   function persistLoans(next) {
     const month = todayStr().slice(0, 7);
-    const balances = {};
-    (next.loans || []).forEach((l) => { balances[l.id] = Number(l.balance) || 0; });
+    const baseSnapshots = next.monthlySnapshots || loanData.monthlySnapshots || {};
+    // 이번 달 기록은 "이번에 잔액이 바뀐(또는 새로 생긴) 대출"만 갱신해요.
+    // 전부 flat 잔액으로 덮어쓰면, 미리 입력해둔 이번 달 잔액이 이름만 바꿔도 옛 값으로 되돌아가요.
+    const prevById = Object.fromEntries((loanData.loans || []).map((l) => [l.id, l]));
+    const carried = getEffectiveLoanBalances(baseSnapshots, month, next.loans || []);
+    const monthSnap = { ...(baseSnapshots[month] || {}) };
+    (next.loans || []).forEach((l) => {
+      const prev = prevById[l.id];
+      if (!prev || Number(prev.balance) !== Number(l.balance)) monthSnap[l.id] = Number(l.balance) || 0;
+      else if (monthSnap[l.id] == null) monthSnap[l.id] = carried[l.id] ?? (Number(l.balance) || 0);
+    });
+    const monthlySnapshots = { ...baseSnapshots, [month]: monthSnap };
+    // 대출 카드의 "현재 잔액"(balance)도 이번 달 기준으로 맞춰둬요 (달이 바뀌어도 옛 값으로 남지 않게)
+    const effectiveNow = getEffectiveLoanBalances(monthlySnapshots, month, next.loans || []);
     const nextWithSnapshot = {
       ...next,
-      monthlySnapshots: { ...(next.monthlySnapshots || loanData.monthlySnapshots || {}), [month]: balances },
+      loans: (next.loans || []).map((l) => (effectiveNow[l.id] != null ? { ...l, balance: effectiveNow[l.id] } : l)),
+      monthlySnapshots,
     };
     setLoanData(nextWithSnapshot);
     debouncedSave(LOANS_KEY, nextWithSnapshot, "대출 정보 저장에 실패했어요.");
@@ -1628,13 +1641,14 @@ function HouseholdBudget() {
     await persistLoans({ ...loanData, loans: loanData.loans.filter((l) => l.id !== id) });
   }
   async function toggleLoanComplete(id) {
+    const balancesNow = getEffectiveLoanBalances(loanData.monthlySnapshots, todayStr().slice(0, 7), loanData.loans);
     const next = {
       ...loanData,
       loans: loanData.loans.map((l) => {
         if (l.id !== id) return l;
         const nowCompleted = !l.completed;
         if (nowCompleted) {
-          return { ...l, completed: true, completedMonth: todayStr().slice(0, 7), preCompleteBalance: l.balance, balance: 0 };
+          return { ...l, completed: true, completedMonth: todayStr().slice(0, 7), preCompleteBalance: balancesNow[l.id] ?? l.balance, balance: 0 };
         }
         const { completedMonth, ...rest } = l;
         return { ...rest, completed: false, balance: l.preCompleteBalance ?? l.balance };
@@ -1751,10 +1765,11 @@ function HouseholdBudget() {
     if (scope === "all") {
       // 대출
       if (loanData.loans.length > 0) {
+        const balancesNow = getEffectiveLoanBalances(loanData.monthlySnapshots, todayStr().slice(0, 7), loanData.loans);
         const loanRows = loanData.loans.map((l) => ({
           이름: l.name,
           최초금액: l.originalBalance || 0,
-          현재잔액: l.balance || 0,
+          현재잔액: balancesNow[l.id] ?? (l.balance || 0),
           이자율: l.rate || 0,
           상환완료: l.completed ? "Y" : "N",
           완료한달: l.completedMonth || "",
