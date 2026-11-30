@@ -156,6 +156,26 @@ function getLoanCompletedMonth(loan, snapshots) {
   return zeroMonth || null;
 }
 
+// 상환완료한 대출의 기록을 정리해요: 완료한 달(없으면 잔액이 처음 0원이 된 달)부터의 모든 월별 기록을 0원으로 맞추고,
+// 완료한 달이 비어 있던 대출엔 그 달을 채워둬요. (화면은 계산으로 0원이 되지만, 저장된 기록·백업도 같이 맞춰야 해요)
+function normalizeCompletedLoans(loanData) {
+  const snapshots = loanData.monthlySnapshots || {};
+  let changed = false;
+  const nextSnapshots = {};
+  Object.keys(snapshots).forEach((m) => { nextSnapshots[m] = { ...snapshots[m] }; });
+  const loans = (loanData.loans || []).map((l) => {
+    const completedMonth = getLoanCompletedMonth(l, snapshots);
+    if (!completedMonth) return l;
+    Object.keys(nextSnapshots).forEach((m) => {
+      const v = nextSnapshots[m][l.id];
+      if (m >= completedMonth && v != null && v !== 0) { nextSnapshots[m][l.id] = 0; changed = true; }
+    });
+    if (!l.completedMonth) { changed = true; return { ...l, completedMonth }; }
+    return l;
+  });
+  return { data: changed ? { ...loanData, loans, monthlySnapshots: nextSnapshots } : loanData, changed };
+}
+
 function getEffectiveLoanBalances(monthlySnapshots, month, loans) {
   const snapshots = monthlySnapshots || {};
   const exact = snapshots[month];
@@ -632,7 +652,11 @@ function HouseholdBudget() {
             (parsed.loans || []).forEach((l) => { balances[l.id] = Number(l.balance) || 0; });
             parsed.monthlySnapshots = { [month]: balances };
           }
-          setLoanData(parsed);
+          const normalizedLoans = normalizeCompletedLoans(parsed);
+          setLoanData(normalizedLoans.data);
+          if (normalizedLoans.changed) {
+            try { await storageSet(LOANS_KEY, normalizedLoans.data); } catch (e) {}
+          }
         } else {
           const seeded = { targetDate: "", loans: DEFAULT_LOANS, monthlySnapshots: {} };
           setLoanData(seeded);
@@ -1654,8 +1678,24 @@ function HouseholdBudget() {
         return { ...rest, completed: false, balance: l.preCompleteBalance ?? l.balance };
       }),
     };
-    await persistLoans(next);
-    setToast(next.loans.find((l) => l.id === id).completed ? "상환 완료로 표시했어요 🎉" : "다시 진행중으로 옮겼어요");
+    const target = next.loans.find((l) => l.id === id);
+    if (target.completed) {
+      // 완료한 달부터 이후 기록은 전부 0원으로 맞춰요 (미리 입력해둔 이후 달 잔액이 남지 않게)
+      await persistLoans(normalizeCompletedLoans(next).data);
+    } else {
+      // 되돌리면, 완료 처리했던 달부터의 기록은 되돌린 잔액으로 이어지게 해요
+      const before = loanData.loans.find((l) => l.id === id);
+      const doneMonth = getLoanCompletedMonth(before, loanData.monthlySnapshots);
+      const restored = target.balance;
+      const snaps = { ...(loanData.monthlySnapshots || {}) };
+      if (doneMonth) {
+        Object.keys(snaps).forEach((m) => {
+          if (m >= doneMonth && snaps[m][id] != null) snaps[m] = { ...snaps[m], [id]: restored };
+        });
+      }
+      await persistLoans({ ...next, monthlySnapshots: snaps });
+    }
+    setToast(target.completed ? "상환 완료로 표시했어요 🎉" : "다시 진행중으로 옮겼어요");
   }
   async function addLoan(e) {
     e.preventDefault();
@@ -1785,7 +1825,8 @@ function HouseholdBudget() {
       Object.entries(loanData.monthlySnapshots || {}).sort().forEach(([month, balances]) => {
         Object.entries(balances).forEach(([loanId, balance]) => {
           const loan = loanData.loans.find((l) => l.id === loanId);
-          if (loan) loanHistRows.push({ 월: month, 대출이름: loan.name, 잔액: balance });
+          const doneMonth = loan ? getLoanCompletedMonth(loan, loanData.monthlySnapshots) : null;
+          if (loan) loanHistRows.push({ 월: month, 대출이름: loan.name, 잔액: doneMonth && month >= doneMonth ? 0 : balance });
         });
       });
       if (loanHistRows.length > 0) {
@@ -2055,7 +2096,7 @@ function HouseholdBudget() {
           });
         }
         if (loanAddedCount > 0 || loanHistAddedCount > 0) {
-          const nextLoanData = { ...loanData, loans: mergedLoans, monthlySnapshots: mergedSnapshots };
+          const nextLoanData = normalizeCompletedLoans({ ...loanData, loans: mergedLoans, monthlySnapshots: mergedSnapshots }).data;
           setLoanData(nextLoanData);
           debouncedSave(LOANS_KEY, nextLoanData, "대출 정보 저장에 실패했어요.");
           importedLoanData = nextLoanData;
